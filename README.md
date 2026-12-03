@@ -87,15 +87,26 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 ## Install
 
-### Homebrew (recommended)
+### macOS (Homebrew)
 
 ```sh
-brew tap mkasa/editty
-brew install editty
+brew tap mkasa/tap && brew trust mkasa/tap && brew install mkasa/tap/editty
 ```
 
-This pulls in `ffmpeg` automatically and builds editty from source. (You still
-need a kitty-graphics-capable terminal to preview video — see Prerequisites.)
+This installs a prebuilt binary (Apple Silicon or Intel) and pulls in `ffmpeg`
+automatically. (You still need a kitty-graphics-capable terminal to preview
+video — see Prerequisites.)
+
+### Linux (mise)
+
+```sh
+mise use -g github:mkasa/editty
+```
+
+Prebuilt binaries for x86_64 and arm64 are attached to each
+[GitHub release](https://github.com/mkasa/editty/releases); they run on glibc
+2.28 or newer (RHEL 8+, Ubuntu 20.04+). Install `ffmpeg` (which provides
+`ffmpeg`, `ffprobe` and `ffplay`) from your distribution as well.
 
 ### From source
 

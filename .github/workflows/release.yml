@@ -1,81 +1,261 @@
 name: release
 
-# Build a macOS universal binary and attach it to a GitHub Release.
-# Triggered by pushing a version tag (e.g. `git tag v0.1.0 && git push --tags`).
-# `workflow_dispatch` lets you build on demand without publishing a release.
+# Builds editty for Linux (amd64, arm64) and macOS (arm64, amd64).
+#
+# Push a `v*` tag to publish a GitHub Release with
+#   editty-{linux,darwin}-{amd64,arm64}.tar.gz + SHA256SUMS
+# and update Formula/editty.rb in mkasa/homebrew-tap (needs the
+# HOMEBREW_TAP_TOKEN secret).
+# Run it manually (workflow_dispatch) for a dry run: build, smoke-test,
+# package and print the formula; nothing is published.
+#
+# editty's crates are pure Rust and link nothing but libc, so one Linux binary
+# per architecture built on RHEL 8 (glibc 2.28) runs on every newer distro;
+# `linux-smoke` proves that. At runtime it runs ffmpeg/ffprobe/ffplay.
+
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch: {}
+  workflow_dispatch:
 
 permissions:
-  contents: write # required to create the GitHub Release
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  macos:
-    runs-on: macos-14 # Apple Silicon runner
+  linux:
+    name: build linux-${{ matrix.arch }} (RHEL 8)
+    runs-on: ${{ matrix.runner }}
+    container: registry.access.redhat.com/ubi8/ubi
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
     steps:
-      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: dnf -y install gcc binutils git tar gzip
 
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: actions/checkout@v7
 
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
-
-      # Pure-Rust deps, so x86_64 cross-compiles fine from the arm64 runner.
-      - name: Build (Apple Silicon)
-        run: cargo build --release --locked --target aarch64-apple-darwin
-
-      - name: Build (Intel)
-        run: cargo build --release --locked --target x86_64-apple-darwin
-
-      - name: Make universal binary
+      - name: Install Rust (version from mise.toml)
         run: |
-          mkdir -p dist
-          lipo -create -output dist/editty \
-            target/aarch64-apple-darwin/release/editty \
-            target/x86_64-apple-darwin/release/editty
-          lipo -info dist/editty
-          chmod +x dist/editty
+          rust=$(sed -n 's/^rust *= *"\(.*\)"/\1/p' mise.toml)
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain "$rust"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Check glibc symbol versions (<= 2.28)
+        run: |
+          strip target/release/editty
+          max=$(objdump -T target/release/editty | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n1)
+          echo "max GLIBC symbol version: $max"
+          echo "### linux-${{ matrix.arch }}: max GLIBC $max" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$(printf '%s\n2.28\n' "$max" | sort -V | tail -n1)" != 2.28 ]; then
+            echo "::error::binary needs GLIBC_$max (> 2.28)"
+            exit 1
+          fi
+          target/release/editty --version
+
+      - name: Package
+        run: tar -C target/release -czf editty-linux-${{ matrix.arch }}.tar.gz editty
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: editty-linux-${{ matrix.arch }}
+          path: editty-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  linux-smoke:
+    name: run on ${{ matrix.distro }} (${{ matrix.arch }})
+    needs: linux
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        distro: [RHEL 8, RHEL 9, Ubuntu 24.04, Ubuntu 26.04]
+        include:
+          - { distro: RHEL 8, image: registry.access.redhat.com/ubi8/ubi, ffmpeg: "" }
+          - { distro: RHEL 9, image: registry.access.redhat.com/ubi9/ubi, ffmpeg: "" }
+          - { distro: Ubuntu 24.04, image: "ubuntu:24.04", ffmpeg: "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg" }
+          - { distro: Ubuntu 26.04, image: "ubuntu:26.04", ffmpeg: "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg" }
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: editty-linux-${{ matrix.arch }}
+
+      - name: Run the binary
+        run: |
+          tar -xzf editty-linux-${{ matrix.arch }}.tar.gz
+          ./editty --version
+          ./editty --help >/dev/null
+          # a missing input is reported cleanly (no ffmpeg needed)
+          if ./editty /nonexistent.mp4 2>err.txt; then exit 1; fi
+          grep -q 'video not found' err.txt
+
+      # UBI repos have no ffmpeg, so the frame test runs on Ubuntu only
+      - name: Install ffmpeg
+        if: matrix.ffmpeg != ''
+        run: ${{ matrix.ffmpeg }}
+
+      - name: Extract a frame headlessly (--show)
+        if: matrix.ffmpeg != ''
+        run: |
+          ffmpeg -loglevel error -f lavfi -i testsrc=duration=1:size=320x240:rate=10 -pix_fmt yuv420p test.mp4
+          ./editty test.mp4 --show 0.5 > frame.out
+          # a kitty graphics escape (ESC _ G) carrying the frame
+          test "$(head -c 3 frame.out | tail -c 2)" = _G
+          test "$(wc -c < frame.out)" -gt 1000
+
+  macos:
+    name: build darwin-${{ matrix.arch }}
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, target: aarch64-apple-darwin, native: true }
+          - { arch: amd64, target: x86_64-apple-darwin, native: false }
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust (version from mise.toml)
+        run: |
+          rust=$(sed -n 's/^rust *= *"\(.*\)"/\1/p' mise.toml)
+          rustup toolchain install "$rust" --profile minimal --target ${{ matrix.target }}
+          rustup default "$rust"
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke test
+        run: |
+          bin=target/${{ matrix.target }}/release/editty
+          file "$bin"
+          if ${{ matrix.native }}; then
+            "$bin" --version
+            "$bin" --help >/dev/null
+            if "$bin" /nonexistent.mp4 2>err.txt; then exit 1; fi
+            grep -q 'video not found' err.txt
+          fi
 
       - name: Package
         run: |
-          version="${GITHUB_REF_NAME:-dev}"
-          name="editty-${version}-macos-universal"
-          mkdir -p "$name"
-          cp dist/editty "$name/"
-          [ -f README.md ] && cp README.md "$name/"
-          tar -czf "${name}.tar.gz" "$name"
-          shasum -a 256 "${name}.tar.gz" | tee "${name}.tar.gz.sha256"
+          strip target/${{ matrix.target }}/release/editty
+          tar -C target/${{ matrix.target }}/release -czf editty-darwin-${{ matrix.arch }}.tar.gz editty
 
-      - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: editty-macos-universal
+          name: editty-darwin-${{ matrix.arch }}
+          path: editty-darwin-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  package:
+    name: checksums + formula
+    needs: [linux, linux-smoke, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: editty-*
+          merge-multiple: true
+
+      - name: Check version
+        run: |
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME"
+            if [ "${tag#v}" != "$version" ]; then
+              echo "::error::tag $tag does not match Cargo.toml version $version"
+              exit 1
+            fi
+          else
+            tag="v$version"
+          fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          ls -l
+          test "$(ls editty-*.tar.gz | wc -l)" = 4
+          sha256sum editty-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Print formula
+        run: scripts/homebrew-formula.sh "$TAG" dist/SHA256SUMS | tee editty.rb
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
           path: |
-            *.tar.gz
-            *.tar.gz.sha256
+            dist/editty-*.tar.gz
+            dist/SHA256SUMS
+            editty.rb
+          if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+  publish:
+    name: publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
         with:
-          files: |
-            *.tar.gz
-            *.tar.gz.sha256
-          generate_release_notes: true
-          body: |
-            macOS universal binary (Apple Silicon + Intel).
+          name: release
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" --generate-notes \
+            dist/editty-*.tar.gz dist/SHA256SUMS
 
-            Requires `ffmpeg` (ffmpeg/ffprobe/ffplay) at runtime and the
-            [kitty](https://sw.kovidgoyal.net/kitty/) terminal for video preview.
-
-            The binary is unsigned, so Gatekeeper may block it on first run.
-            Allow it with:
-
-            ```sh
-            xattr -dr com.apple.quarantine ./editty
-            ```
+  homebrew:
+    name: update mkasa/homebrew-tap
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+      - name: Push Formula/editty.rb
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::error::HOMEBREW_TAP_TOKEN is not set; cannot update mkasa/homebrew-tap"
+            exit 1
+          fi
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/mkasa/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp editty.rb tap/Formula/editty.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/editty.rb
+          git diff --cached --quiet || git commit -m "editty ${GITHUB_REF_NAME}"
+          for i in 1 2 3 4 5; do
+            if git push origin HEAD; then exit 0; fi
+            echo "push failed (attempt $i); rebasing and retrying"
+            sleep $((i * 5))
+            git pull --rebase
+          done
+          echo "::error::could not push to mkasa/homebrew-tap after 5 attempts"
+          exit 1
