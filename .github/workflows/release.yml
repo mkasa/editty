@@ -115,15 +115,11 @@ jobs:
           test "$(head -c 3 frame.out | tail -c 2)" = _G
           test "$(wc -c < frame.out)" -gt 1000
 
+  # Both macOS targets build on one runner: macOS runners are scarce, and a
+  # second job can sit in the queue until GitHub gives up on it.
   macos:
-    name: build darwin-${{ matrix.arch }}
+    name: build darwin-arm64 and darwin-amd64
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: arm64, target: aarch64-apple-darwin, native: true }
-          - { arch: amd64, target: x86_64-apple-darwin, native: false }
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
@@ -132,32 +128,37 @@ jobs:
       - name: Install Rust (version from mise.toml)
         run: |
           rust=$(sed -n 's/^rust *= *"\(.*\)"/\1/p' mise.toml)
-          rustup toolchain install "$rust" --profile minimal --target ${{ matrix.target }}
+          rustup toolchain install "$rust" --profile minimal \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
           rustup default "$rust"
 
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: |
+          cargo build --release --locked \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
 
+      # the runner is arm64, so this smoke-tests the native binary
       - name: Smoke test
         run: |
-          bin=target/${{ matrix.target }}/release/editty
-          file "$bin"
-          if ${{ matrix.native }}; then
-            "$bin" --version
-            "$bin" --help >/dev/null
-            if "$bin" /nonexistent.mp4 2>err.txt; then exit 1; fi
-            grep -q 'video not found' err.txt
-          fi
+          file target/*-apple-darwin/release/editty
+          bin=target/aarch64-apple-darwin/release/editty
+          "$bin" --version
+          "$bin" --help >/dev/null
+          if "$bin" /nonexistent.mp4 2>err.txt; then exit 1; fi
+          grep -q 'video not found' err.txt
 
       - name: Package
         run: |
-          strip target/${{ matrix.target }}/release/editty
-          tar -C target/${{ matrix.target }}/release -czf editty-darwin-${{ matrix.arch }}.tar.gz editty
+          for pair in arm64:aarch64-apple-darwin amd64:x86_64-apple-darwin; do
+            arch=${pair%%:*} target=${pair#*:}
+            strip target/$target/release/editty
+            tar -C target/$target/release -czf editty-darwin-$arch.tar.gz editty
+          done
 
       - uses: actions/upload-artifact@v7
         with:
-          name: editty-darwin-${{ matrix.arch }}
-          path: editty-darwin-${{ matrix.arch }}.tar.gz
+          name: editty-darwin
+          path: editty-darwin-*.tar.gz
           if-no-files-found: error
 
   package:
